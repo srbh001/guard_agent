@@ -11,108 +11,108 @@ class GuardAgent:
             "Saurabh": "saurabh.jpg",
             "Cherish": "cherish.jpg",
         }
-        self.face_guard = FaceGuard(known_faces=known, threshold=0.4)
+        self.face_guard = FaceGuard(
+            known_faces=known, threshold=0.4, camera_index=camera_index
+        )
         self.guard_agent = GuardAudio(model_size="tiny")
         self.camera_index = camera_index
 
-    def verify_and_activate(
-        self, duration: float = 1.0, min_fraction: float = 0.5, mirror: bool = False
-    ):
-        """
-        Verify identity by sampling the camera for `duration` seconds.
-        A trusted person must appear in at least `min_fraction` of sampled frames
-        to consider verification successful.
-        """
-        cam_idx = getattr(self.face_guard, "camera_index", self.camera_index)
-        cap = cv2.VideoCapture(cam_idx)
-        if not cap.isOpened():
-            sprint(f"Cannot open camera index {cam_idx}", type="e")
-            return
 
-        start_ts = time.time()
-        frames = 0
-        name_counts = {}
-        max_confidence_for_name = {}
-
-        sprint(f"Starting verification sampling for {duration} seconds...")
-
-        try:
-            while (time.time() - start_ts) < duration:
-                ret, frame = cap.read()
-                if not ret:
-                    sprint("Failed to grab frame from camera.", type="w")
-                    time.sleep(0.05)
-                    continue
-
-                if mirror:
-                    frame = cv2.flip(frame, 1)
-
-                detections = self.face_guard.who_is_there(frame)
-                frames += 1
-
-                if not detections:
-                    continue
-
-                best = max(detections, key=lambda d: d.get("confidence", 0.0))
-                if not best.get("is_intruder", True):
-                    name = best["name"]
-                    conf = best.get("confidence", 0.0)
-                    name_counts[name] = name_counts.get(name, 0) + 1
-                    max_confidence_for_name[name] = max(
-                        max_confidence_for_name.get(name, 0.0), conf
-                    )
-
-                # tiny sleep to be gentle on CPU
-                time.sleep(0.01)
-        finally:
-            cap.release()
-
-        if frames == 0:
-            sprint("No frames captured during verification.", type="e")
-            return
-
-        if not name_counts:
-            sprint("No trusted face detected during verification.", type="e")
-            return
-
-        # determine most-seen trusted name and its stats
-        best_name, count = max(name_counts.items(), key=lambda kv: kv[1])
-        fraction = count / frames
-        best_conf = max_confidence_for_name.get(best_name, 0.0)
-
-        sprint(
-            f"Verification summary: '{best_name}' seen in {count}/{frames} frames "
-            f"({fraction:.2f} fraction), best confidence {best_conf:.2f}"
-        )
-
-        if fraction >= min_fraction:
+        def on_intruder_detected(detection):
             sprint(
-                f"Trusted person '{best_name}' verified (threshold {min_fraction}). Activating guard mode."
+                f"INTRUDER DETECTED: {detection['name']} "
+                f"(confidence: {detection['confidence']:.2f})",
+                "e"
             )
-            try:
-                setattr(self.guard_agent, "speaker", best_name)
-            except Exception:
-                pass
-            self.guard_agent.activate_guard_mode()
-        else:
-            sprint(
-                f"Trusted person not consistently present (seen {fraction:.2f}, required {min_fraction}).",
-                type="e",
-            )
+            if (
+                hasattr(self.guard_agent, "state")
+                and self.guard_agent.state == "GUARD_MODE"
+            ):
+                self.guard_agent.respond(
+                    f"Intruder detected! Confidence {detection['confidence']:.2f}"
+                )
+
+        self.face_guard.on_intruder_detected = on_intruder_detected
 
     def run(self):
-        while True:
-            command = self.guard_agent.record_and_transcribe(duration=5)
+        # Start continuous monitoring immediately
+        sprint("Starting continuous room monitoring...")
+        self.face_guard.start_continuous_monitoring()
 
-            if "guard" in command and "room" in command:
-                self.verify_and_activate(duration=1.0, min_fraction=0.5, mirror=False)
-            elif "stop" in command or "deactivate" in command:
-                self.guard_agent.deactivate_guard_mode()
-            elif "exit" in command or "quit" in command:
-                self.guard_agent.respond("Goodbye! Exiting.")
-                break
+        try:
+            while True:
+                command = self.guard_agent.record_and_transcribe(duration=5)
+
+                if "guard" in command and "room" in command:
+                    success, verified_name = self.face_guard.verify_and_activate(
+                        duration=1.0, min_fraction=0.5, mirror=False
+                    )
+
+                    if success:
+                        sprint(
+                            f"Trusted person '{verified_name}' verified. Activating guard mode."
+                        )
+                        try:
+                            setattr(self.guard_agent, "speaker", verified_name)
+                        except Exception:
+                            pass
+                        self.guard_agent.activate_guard_mode()
+                    else:
+                        # Check if any face was detected during verification
+                        # If verification failed but faces were detected, it's an intruder
+                        ret, frame = self.face_guard.cap.read()
+                        if ret:
+                            detections = self.face_guard.who_is_there(frame)
+                            if detections:
+                                sprint(
+                                    "🚨 INTRUDER DETECTED during verification attempt!",
+                                    type="e",
+                                )
+                                self.guard_agent.respond(
+                                    "INTRUDER ALERT! Unauthorized person detected. Access denied!"
+                                )
+
+                                # Save intruder face(s) from verification attempt
+                                for detection in detections:
+                                    if detection["is_intruder"]:
+                                        self.face_guard.save_intruder_face(
+                                            frame, detection
+                                        )
+                                        sprint(
+                                            f"Saved intruder face with confidence {detection['confidence']:.2f}"
+                                        )
+                            else:
+                                sprint(
+                                    "Verification failed - no face detected.", type="w"
+                                )
+                                self.guard_agent.respond(
+                                    "No person detected. Please position yourself in front of the camera."
+                                )
+                        else:
+                            sprint(
+                                "Verification failed. Guard mode not activated.",
+                                type="e",
+                            )
+                            self.guard_agent.respond(
+                                "Verification failed. Access denied."
+                            )
+
+                elif "stop" in command or "deactivate" in command:
+                    self.guard_agent.deactivate_guard_mode()
+                elif "exit" in command or "quit" in command:
+                    self.guard_agent.respond("Goodbye! Shutting down guard system.")
+                    break
+
+        finally:
+            # Clean up resources
+            sprint("Shutting down guard system...")
+            self.face_guard.cleanup()
 
 
 if __name__ == "__main__":
     system = GuardAgent()
-    system.run()
+    try:
+        system.run()
+    except KeyboardInterrupt:
+        sprint("System interrupted by user")
+        system.face_guard.cleanup()
