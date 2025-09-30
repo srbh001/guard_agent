@@ -271,7 +271,6 @@ class FaceGuard:
                         top, right, bottom, left = detection["box"]
                         face_key = f"{left}_{top}_{right}_{bottom}"
 
-
                         # TODO: more robust method to identify unique intruders
                         if (
                             face_key not in last_intruder_save
