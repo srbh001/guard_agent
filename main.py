@@ -40,8 +40,12 @@ class GuardAgent:
         try:
             while True:
                 command = self.guard_agent.record_and_transcribe(duration=5)
+                ACTIVATE_COMMANDS = ["activate", "guard", "start", "monitor"]
                 if self.state == "IDLE":
-                    if "guard" in command and "room" in command:
+                    if (
+                        any(ac in command for ac in ACTIVATE_COMMANDS)
+                        and "room" in command
+                    ):
                         sprint("Starting continuous room monitoring...")
                         self.face_guard.start_continuous_monitoring()
 
@@ -60,6 +64,11 @@ class GuardAgent:
                     agent_response = self.llm_agent.respond(command)
                     sprint("AGENT says: " + agent_response, "w")
                     self.guard_agent.respond(agent_response)
+                if self.state == "TRUSTED":
+                    if "exit" in command:
+                        sprint("Exiting guard mode...")
+                        sprint("Agent says: Goodbye! Shutting down guard system.")
+                        self.guard_agent.respond("Goodbye! Shutting down guard system.")
 
         finally:
             # Clean up resources
