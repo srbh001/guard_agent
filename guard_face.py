@@ -33,9 +33,17 @@ class FaceGuard:
         self.monitor_thread = None
         self.cap = None
         self.on_intruder_detected = None
+        
+        # Track intruder encodings to avoid duplicate saves
+        self.intruder_encodings = []
+        self.intruder_last_seen = {}  # encoding_idx -> timestamp
+        
+        # Thread safety
+        self._cleanup_in_progress = False
+        self._camera_lock = threading.Lock()
 
         os.makedirs(self.intruder_folder, exist_ok=True)
-
+        
         self._initialize_camera()
 
         self._load_known_faces(known_faces)
@@ -93,6 +101,9 @@ class FaceGuard:
         Analyze a single BGR frame and detect faces.
         Returns list of detection dictionaries with name, confidence, etc.
         """
+        if self._cleanup_in_progress:
+            return []
+        
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         locations = face_recognition.face_locations(rgb)
         encodings = face_recognition.face_encodings(rgb, locations)
@@ -133,6 +144,9 @@ class FaceGuard:
         Verify identity by sampling camera for duration seconds.
         Returns (success: bool, best_name: str or None)
         """
+        if self._cleanup_in_progress:
+            return False, None
+        
         start_ts = time.time()
         frames = 0
         name_counts = {}
@@ -142,7 +156,14 @@ class FaceGuard:
 
         try:
             while (time.time() - start_ts) < duration:
-                ret, frame = self.cap.read()
+                if self._cleanup_in_progress:
+                    break
+                
+                with self._camera_lock:
+                    if not self.cap or not self.cap.isOpened():
+                        break
+                    ret, frame = self.cap.read()
+                
                 if not ret:
                     sprint("Failed to grab frame from camera.", type="w")
                     time.sleep(0.05)
@@ -200,11 +221,52 @@ class FaceGuard:
 
         return success, best_name if success else None
 
-    def save_intruder_face(self, frame: np.ndarray, detection: dict) -> str:
+    def save_intruder_face(self, frame: np.ndarray, detection: dict, encoding=None):
         """
         Crop and save an intruder's face with timestamp.
-        Returns path to saved image.
+        Uses face encoding to avoid saving duplicates of the same person.
+        Returns path to saved image or None if duplicate.
         """
+        # If encoding not provided, compute it
+        if encoding is None:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            top, right, bottom, left = detection["box"]
+            face_encodings = face_recognition.face_encodings(
+                rgb, [(top, right, bottom, left)]
+            )
+            if not face_encodings:
+                sprint("Could not compute encoding for intruder face", "w")
+                return None
+            encoding = face_encodings[0]
+
+        # Check if this intruder has been seen before
+        current_time = time.time()
+        cooldown = 30  # seconds between saves for same person
+
+        is_duplicate = False
+        if self.intruder_encodings:
+            distances = face_recognition.face_distance(
+                self.intruder_encodings, encoding
+            )
+            min_dist = float(np.min(distances))
+            best_idx = int(np.argmin(distances))
+
+            # If very similar face seen recently, skip
+            if min_dist < 0.6:  # Same person threshold
+                last_seen = self.intruder_last_seen.get(best_idx, 0)
+                if current_time - last_seen < cooldown:
+                    # sprint(
+                    #     f"Skipping duplicate intruder save "
+                    #     f"(seen {current_time - last_seen:.1f}s ago)",
+                    #     "i",
+                    # )
+                    return None
+                else:
+                    # Update last seen time
+                    self.intruder_last_seen[best_idx] = current_time
+                    is_duplicate = True
+
+        # Save the image
         timestamp = int(time.time())
         filename = f"intruder_{timestamp}_{detection['confidence']:.2f}.jpg"
         filepath = os.path.join(self.intruder_folder, filename)
@@ -221,6 +283,11 @@ class FaceGuard:
         face_crop = frame[top:bottom, left:right]
         cv2.imwrite(filepath, face_crop)
         sprint(f"Saved intruder face: {filename}")
+
+        # Store encoding if new
+        if not is_duplicate:
+            self.intruder_encodings.append(encoding)
+            self.intruder_last_seen[len(self.intruder_encodings) - 1] = current_time
 
         return filepath
 
@@ -251,12 +318,18 @@ class FaceGuard:
 
     def _monitoring_loop(self):
         """Internal monitoring loop that runs in separate thread."""
-        last_intruder_save = {}
-        save_cooldown = 10  # seconds between saves for same person
-
         while self.is_monitoring:
             try:
-                ret, frame = self.cap.read()
+                if self._cleanup_in_progress:
+                    break
+                
+                with self._camera_lock:
+                    if not self.cap or not self.cap.isOpened():
+                        sprint("Camera not available in monitoring loop", "w")
+                        time.sleep(1)
+                        continue
+                    ret, frame = self.cap.read()
+                
                 if not ret:
                     time.sleep(0.1)
                     continue
@@ -265,29 +338,30 @@ class FaceGuard:
 
                 for detection in detections:
                     if detection["is_intruder"]:
-                        current_time = time.time()
-
-                        # Create a simple key based on face location
+                        # Compute encoding for duplicate detection
+                        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                         top, right, bottom, left = detection["box"]
-                        face_key = f"{left}_{top}_{right}_{bottom}"
+                        face_encodings = face_recognition.face_encodings(
+                            rgb, [(top, right, bottom, left)]
+                        )
 
-                        # TODO: more robust method to identify unique intruders
-                        if (
-                            face_key not in last_intruder_save
-                            or current_time - last_intruder_save[face_key]
-                            > save_cooldown
-                        ):
-                            self.save_intruder_face(frame, detection)
-                            last_intruder_save[face_key] = current_time
+                        if face_encodings:
+                            encoding = face_encodings[0]
+                            # save_intruder_face handles duplicate detection
+                            saved_path = self.save_intruder_face(
+                                frame, detection, encoding
+                            )
 
-                            # Call callback if provided
-                            if self.on_intruder_detected:
+                            # Only call callback if actually saved (not dup)
+                            if saved_path and self.on_intruder_detected:
                                 self.on_intruder_detected(detection)
 
                 time.sleep(0.1)  # Process ~10 FPS to reduce CPU usage
 
             except Exception as e:
                 sprint(f"Error in monitoring loop: {e}", type="e")
+                if not self.is_monitoring:
+                    break
                 time.sleep(1)
 
     def visualize(self, mirror=False):
@@ -338,10 +412,33 @@ class FaceGuard:
 
     def cleanup(self):
         """Clean up resources."""
+        sprint("Starting FaceGuard cleanup...")
+        self._cleanup_in_progress = True
+        
+        # Stop monitoring thread first
         self.stop_continuous_monitoring()
-        if self.cap:
-            self.cap.release()
-        cv2.destroyAllWindows()
+        
+        # Give threads time to exit
+        time.sleep(0.2)
+        
+        # Release camera safely with lock
+        with self._camera_lock:
+            if self.cap:
+                try:
+                    if self.cap.isOpened():
+                        self.cap.release()
+                    self.cap = None
+                except Exception as e:
+                    sprint(f"Error releasing camera: {e}", "w")
+        
+        # Destroy any OpenCV windows
+        try:
+            cv2.destroyAllWindows()
+            # Give CV2 time to cleanup
+            cv2.waitKey(1)
+        except Exception as e:
+            sprint(f"Error destroying windows: {e}", "w")
+        
         sprint("FaceGuard cleaned up")
 
 

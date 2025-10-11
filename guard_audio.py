@@ -25,9 +25,9 @@ class GuardAudio:
     def cleanup(self):
         """Clean up audio resources."""
         try:
-            with self._audio_lock:
-                sd.stop()
-                self.is_running = False
+            self.is_running = False
+            # Stop all audio playback and recording
+            sd.stop()
             sprint("Audio resources cleaned up")
         except Exception as e:
             sprint(f"Error cleaning up audio: {e}", "e")
@@ -109,7 +109,7 @@ class GuardAudio:
         sprint("Audio system stopped")
 
     def activate_guard_mode(self):
-        if self.state == "IDLE":
+        if self.state == "IDLE" or self.state == "TRUSTED":
             self.state = "GUARD_MODE"
             msg = "Guard mode activated!"
             sprint(msg)

@@ -4,6 +4,7 @@ import threading
 import signal
 import sys
 import atexit
+from enum import Enum
 from guard_audio import GuardAudio
 from guard_face import FaceGuard
 from sprint import sprint, set_gui_instance
@@ -11,10 +12,17 @@ from llm import GenerativeRoomGuardAgent
 from gui import GuardGUI
 
 
+class SystemState(Enum):
+    """System states for the guard agent"""
+    IDLE = "IDLE"  # Listening, not monitoring
+    TRUSTED = "TRUSTED"  # Verified person in control
+    INTRUDER = "INTRUDER"  # Unauthorized person detected
+
+
 class GuardAgent:
     def __init__(self, camera_index: int = 0):
         known = {
-            "Saurabh": "saurabh.jpg",
+            # "Saurabh": "saurabh.jpg",
             "Cherish": "cherish.jpg",
         }
         self.face_guard = FaceGuard(
@@ -23,7 +31,7 @@ class GuardAgent:
         self.guard_agent = GuardAudio(model_size="tiny")
         self.llm_agent = GenerativeRoomGuardAgent(agent_name="Guard-17")
         self.camera_index = camera_index
-        self.state = "IDLE"
+        self.state = SystemState.IDLE
         self.running = False
         self.audio_thread = None
         self.shutdown_event = threading.Event()
@@ -31,6 +39,9 @@ class GuardAgent:
 
         self.gui = GuardGUI(self.face_guard)
         set_gui_instance(self.gui)
+        
+        # Set exit callback for GUI
+        self.gui.set_exit_callback(self._gui_exit_handler)
 
         self.face_guard.start_continuous_monitoring()
 
@@ -52,6 +63,11 @@ class GuardAgent:
 
         self.face_guard.on_intruder_detected = on_intruder_detected
 
+    def _gui_exit_handler(self):
+        """Handle GUI window close event."""
+        sprint("GUI close requested, initiating shutdown...")
+        self.stop()
+
     def run_audio_loop(self):
         """Run the audio processing loop in a separate thread."""
         try:
@@ -68,45 +84,91 @@ class GuardAgent:
                     with self._state_lock:
                         current_state = self.state
 
-                    if current_state == "IDLE":
+                    if current_state == SystemState.IDLE:
+                        # IDLE state: System is listening but not monitoring
                         if (
                             any(ac in command for ac in ACTIVATE_COMMANDS)
                             and "room" in command
                         ):
-                            sprint("Activating room guard mode...")
+                            sprint("Attempting to activate guard mode...")
+                            # Verify identity and set state
+                            self.verify_set_state_loop()
 
-                            THRESHOLD = 3  # Reduced attempts
-                            for i in range(THRESHOLD):
-                                if self.shutdown_event.is_set():
-                                    break
-                                a = self.verify_set_state_loop()
-                                if a:
-                                    break
-
-                        elif "stop" in command or "deactivate" in command:
-                            if hasattr(self.guard_agent, "deactivate_guard_mode"):
-                                self.guard_agent.deactivate_guard_mode()
                         elif "exit" in command or "quit" in command:
                             sprint("Goodbye! Shutting down guard system.")
+                            if self.guard_agent.is_running:
+                                self.guard_agent.respond("Goodbye! Shutting down.")
                             self.stop()
                             break
 
-                    elif current_state == "INTRUDER":
-                        agent_response = self.llm_agent.respond(command)
-                        sprint("AGENT says: " + agent_response, "w")
-                        if self.guard_agent.is_running:
-                            self.guard_agent.respond(agent_response)
+                    elif current_state == SystemState.TRUSTED:
+                        # TRUSTED state: Verified person is in control
+                        if (
+                            any(ac in command for ac in ACTIVATE_COMMANDS)
+                            and "room" in command
+                        ):
+                            # Activate monitoring
+                            sprint("Activating room monitoring...")
+                            if hasattr(self.guard_agent, "activate_guard_mode"):
+                                self.guard_agent.activate_guard_mode()
 
-                    elif current_state == "TRUSTED":
-                        if "exit" in command:
+                        elif "stop" in command or "deactivate" in command:
+                            # Deactivate monitoring and return to IDLE
+                            sprint("Deactivating monitoring, returning to IDLE...")
+                            if hasattr(self.guard_agent, "deactivate_guard_mode"):
+                                self.guard_agent.deactivate_guard_mode()
+                            with self._state_lock:
+                                self.state = SystemState.IDLE
+                            sprint("System returned to IDLE state")
+
+                        elif "exit" in command or "quit" in command:
                             sprint("Exiting guard mode...")
-                            sprint("Agent says: Goodbye! Shutting down guard system.")
                             if self.guard_agent.is_running:
                                 self.guard_agent.respond(
                                     "Goodbye! Shutting down guard system."
                                 )
                             self.stop()
                             break
+
+                    elif current_state == SystemState.INTRUDER:
+                        # INTRUDER state: LLM handles interaction
+                        # intruder cannot exit/deactivate
+                        # Check if a verified person appears
+                        if self.face_guard.cap and self.face_guard.cap.isOpened():
+                            ret, frame = self.face_guard.cap.read()
+                            if ret:
+                                detections = self.face_guard.who_is_there(frame)
+                                trusted_detected = [
+                                    d for d in detections if not d["is_intruder"]
+                                ]
+
+                                if trusted_detected:
+                                    # Verified person appeared!
+                                    verified_person = trusted_detected[0]["name"]
+                                    sprint(
+                                        f"Verified person '{verified_person}' "
+                                        "detected! Switching to TRUSTED state."
+                                    )
+                                    with self._state_lock:
+                                        self.state = SystemState.TRUSTED
+                                    if self.guard_agent.is_running:
+                                        self.guard_agent.respond(
+                                            f"Welcome {verified_person}! "
+                                            f"Access granted. "
+                                            f"You now have control."
+                                        )
+                                    setattr(
+                                        self.guard_agent,
+                                        "speaker",
+                                        verified_person,
+                                    )
+                                    continue
+
+                        # LLM handles all intruder interactions
+                        agent_response = self.llm_agent.respond(command)
+                        sprint("AGENT says: " + agent_response, "w")
+                        if self.guard_agent.is_running:
+                            self.guard_agent.respond(agent_response)
 
                     # Small delay to prevent excessive CPU usage
                     if not self.shutdown_event.wait(0.1):
@@ -125,46 +187,74 @@ class GuardAgent:
             sprint("Audio processing stopped")
 
     def verify_set_state_loop(self):
+        """
+        Attempt to verify identity via face recognition.
+        - If verified: go to TRUSTED state
+        - If intruder: go to INTRUDER state, save pic once,
+          allow verified person to override
+        """
         with self._state_lock:
-            if not self.state == "IDLE":
-                return True
+            if self.state != SystemState.IDLE:
+                sprint(
+                    f"Already in {self.state.value} state, skipping verification",
+                    type="w",
+                )
+                return
 
         success, verified_name = self.face_guard.verify_and_activate(
             duration=1.0, min_fraction=0.5, mirror=False
         )
 
         if success:
+            # Verified person detected
             with self._state_lock:
-                self.state = "TRUSTED"
-            sprint(f"Trusted person '{verified_name}' verified. Activating guard mode.")
+                self.state = SystemState.TRUSTED
+            sprint(f"Trusted person '{verified_name}' verified. Ready for commands.")
             try:
                 setattr(self.guard_agent, "speaker", verified_name)
-                if hasattr(self.guard_agent, "activate_guard_mode"):
-                    self.guard_agent.activate_guard_mode()
+                if self.guard_agent.is_running:
+                    self.guard_agent.respond(
+                        f"Welcome {verified_name}. I'm ready for your commands."
+                    )
             except Exception as e:
                 sprint(f"Error setting speaker: {e}", "e")
-                return False
-            return True
         else:
+            # No verified person, check for intruder
             if not self.face_guard or not self.face_guard.cap:
-                return False
+                sprint("Camera not available", type="e")
+                return
 
             ret, frame = self.face_guard.cap.read()
             if ret:
                 detections = self.face_guard.who_is_there(frame)
                 if detections:
-                    sprint("INTRUDER DETECTED", type="e")
-                    if self.guard_agent.is_running:
-                        self.guard_agent.respond(
-                            "INTRUDER ALERT! Unauthorized person detected. Access denied!"
-                        )
-
+                    intruder_found = False
                     for detection in detections:
                         if detection["is_intruder"]:
+                            intruder_found = True
+                            # Save intruder pic ONCE
                             self.face_guard.save_intruder_face(frame, detection)
                             sprint(
-                                f"Saved intruder face with confidence {detection['confidence']:.2f}"
+                                f"Intruder detected with confidence "
+                                f"{detection['confidence']:.2f}"
                             )
+                            break
+
+                    if intruder_found:
+                        sprint("INTRUDER DETECTED - entering INTRUDER state")
+                        with self._state_lock:
+                            self.state = SystemState.INTRUDER
+                        if self.guard_agent.is_running:
+                            self.guard_agent.respond(
+                                "INTRUDER ALERT! Unauthorized person "
+                                "detected. Access denied!"
+                            )
+                    else:
+                        # Trusted person detected but verification failed
+                        sprint(
+                            "Verification failed but no intruder. Try again.",
+                            type="w",
+                        )
                 else:
                     sprint(
                         "Verification failed - no face detected.",
@@ -172,19 +262,16 @@ class GuardAgent:
                     )
                     if self.guard_agent.is_running:
                         self.guard_agent.respond(
-                            "No person detected. Please position yourself in front of the camera."
+                            "No person detected. "
+                            "Please position yourself in front of the camera."
                         )
             else:
                 sprint(
-                    "Verification failed. Guard mode not activated.",
+                    "Verification failed - could not read from camera.",
                     type="e",
                 )
                 if self.guard_agent.is_running:
                     self.guard_agent.respond("Verification failed. Access denied.")
-
-            with self._state_lock:
-                self.state = "INTRUDER"
-            return True
 
     def start(self):
         """Start the guard system."""
@@ -221,24 +308,37 @@ class GuardAgent:
         if not self.running:
             return
 
+        sprint("Shutting down guard system...")
         self.running = False
         self.shutdown_event.set()
-        sprint("Shutting down guard system...")
 
-        # Stop audio first
-        if hasattr(self, "guard_agent"):
-            self.guard_agent.stop()
+        # Stop face guard monitoring first
+        if hasattr(self, "face_guard") and self.face_guard:
+            try:
+                self.face_guard.stop_continuous_monitoring()
+            except Exception as e:
+                sprint(f"Error stopping face guard monitoring: {e}", "w")
 
-        # Wait for audio thread to finish
+        # Stop audio system
+        if hasattr(self, "guard_agent") and self.guard_agent:
+            try:
+                self.guard_agent.stop()
+            except Exception as e:
+                sprint(f"Error stopping audio: {e}", "w")
+
+        # Wait for audio thread with timeout
         if self.audio_thread and self.audio_thread.is_alive():
             sprint("Waiting for audio thread to finish...")
-            self.audio_thread.join(timeout=3.0)
+            self.audio_thread.join(timeout=2.0)
             if self.audio_thread.is_alive():
                 sprint("Audio thread did not finish in time", "w")
 
-        # Clean up face guard
-        if hasattr(self, "face_guard"):
-            self.face_guard.cleanup()
+        # Clean up face guard camera
+        if hasattr(self, "face_guard") and self.face_guard:
+            try:
+                self.face_guard.cleanup()
+            except Exception as e:
+                sprint(f"Error cleaning up face guard: {e}", "w")
 
         sprint("Guard system shutdown complete")
 

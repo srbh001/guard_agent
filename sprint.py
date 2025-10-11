@@ -39,6 +39,12 @@ def sprint(msg, type="i"):
     # GUI output if available
     if _gui_instance and hasattr(_gui_instance, 'log_message'):
         try:
-            _gui_instance.log_message(msg, gui_type)
-        except Exception as e:
-            print(f"GUI logging error: {e}")
+            # Check if GUI is still alive
+            if hasattr(_gui_instance, '_gui_destroyed'):
+                if not _gui_instance._gui_destroyed:
+                    _gui_instance.log_message(msg, gui_type)
+            else:
+                _gui_instance.log_message(msg, gui_type)
+        except Exception:
+            # Silently ignore GUI logging errors during shutdown
+            pass
