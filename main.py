@@ -14,6 +14,7 @@ from gui import GuardGUI
 
 class SystemState(Enum):
     """System states for the guard agent"""
+
     IDLE = "IDLE"  # Listening, not monitoring
     TRUSTED = "TRUSTED"  # Verified person in control
     INTRUDER = "INTRUDER"  # Unauthorized person detected
@@ -22,7 +23,7 @@ class SystemState(Enum):
 class GuardAgent:
     def __init__(self, camera_index: int = 0):
         known = {
-            # "Saurabh": "saurabh.jpg",
+            "Saurabh": "saurabh.jpg",
             "Cherish": "cherish.jpg",
         }
         self.face_guard = FaceGuard(
@@ -39,7 +40,7 @@ class GuardAgent:
 
         self.gui = GuardGUI(self.face_guard)
         set_gui_instance(self.gui)
-        
+
         # Set exit callback for GUI
         self.gui.set_exit_callback(self._gui_exit_handler)
 
@@ -66,7 +67,9 @@ class GuardAgent:
     def _gui_exit_handler(self):
         """Handle GUI window close event."""
         sprint("GUI close requested, initiating shutdown...")
-        self.stop()
+        # Set shutdown flags for graceful exit
+        self.running = False
+        self.shutdown_event.set()
 
     def run_audio_loop(self):
         """Run the audio processing loop in a separate thread."""
@@ -98,7 +101,15 @@ class GuardAgent:
                             sprint("Goodbye! Shutting down guard system.")
                             if self.guard_agent.is_running:
                                 self.guard_agent.respond("Goodbye! Shutting down.")
-                            self.stop()
+                            # Set flags to exit gracefully
+                            self.running = False
+                            self.shutdown_event.set()
+                            # Trigger GUI close if it's still running
+                            if hasattr(self, 'gui') and self.gui:
+                                try:
+                                    self.gui.root.quit()
+                                except Exception:
+                                    pass
                             break
 
                     elif current_state == SystemState.TRUSTED:
@@ -127,7 +138,15 @@ class GuardAgent:
                                 self.guard_agent.respond(
                                     "Goodbye! Shutting down guard system."
                                 )
-                            self.stop()
+                            # Set flags to exit gracefully
+                            self.running = False
+                            self.shutdown_event.set()
+                            # Trigger GUI close if it's still running
+                            if hasattr(self, 'gui') and self.gui:
+                                try:
+                                    self.gui.root.quit()
+                                except Exception:
+                                    pass
                             break
 
                     elif current_state == SystemState.INTRUDER:
@@ -183,7 +202,14 @@ class GuardAgent:
         except Exception as e:
             sprint(f"Audio loop error: {str(e)}", "e")
         finally:
-            self.guard_agent.stop()
+            # Clean up audio (avoid thread join issue by not calling stop)
+            if hasattr(self, "guard_agent") and self.guard_agent:
+                if self.guard_agent.is_running:
+                    self.guard_agent.is_running = False
+                    try:
+                        self.guard_agent.cleanup()
+                    except Exception as e:
+                        sprint(f"Error in audio cleanup: {e}", "w")
             sprint("Audio processing stopped")
 
     def verify_set_state_loop(self):
@@ -294,8 +320,18 @@ class GuardAgent:
         try:
             # Run the GUI (this blocks until GUI is closed)
             self.gui.run()
+        except KeyboardInterrupt:
+            sprint("Keyboard interrupt received")
         finally:
-            self.stop()
+            # Ensure cleanup happens
+            if self.running:
+                self.stop()
+            
+            # Wait a bit for threads to finish
+            time.sleep(0.3)
+            
+            sprint("System exit complete")
+            sys.exit(0)
 
     def _signal_handler(self, signum, frame):
         """Handle system signals for clean shutdown."""
@@ -312,6 +348,13 @@ class GuardAgent:
         self.running = False
         self.shutdown_event.set()
 
+        # Check if we're being called from the audio thread
+        is_audio_thread = (
+            threading.current_thread() == self.audio_thread
+            if self.audio_thread
+            else False
+        )
+
         # Stop face guard monitoring first
         if hasattr(self, "face_guard") and self.face_guard:
             try:
@@ -326,8 +369,12 @@ class GuardAgent:
             except Exception as e:
                 sprint(f"Error stopping audio: {e}", "w")
 
-        # Wait for audio thread with timeout
-        if self.audio_thread and self.audio_thread.is_alive():
+        # Wait for audio thread (only if not called from audio thread)
+        if (
+            not is_audio_thread
+            and self.audio_thread
+            and self.audio_thread.is_alive()
+        ):
             sprint("Waiting for audio thread to finish...")
             self.audio_thread.join(timeout=2.0)
             if self.audio_thread.is_alive():
