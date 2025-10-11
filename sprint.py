@@ -9,11 +9,36 @@ ERR = f"{RED}[ERROR]:   {RESET} "
 TST = f"{GREEN}[TEST]:  {RESET} "
 WARN = f"{YELLOW}[WARNING]:  {RESET} "
 
+# Global GUI instance for logging
+_gui_instance = None
+
+def set_gui_instance(gui):
+    """Set the global GUI instance for sprint function."""
+    global _gui_instance
+    _gui_instance = gui
 
 def sprint(msg, type="i"):
+    """
+    Print message to console and/or GUI based on availability.
+    
+    Args:
+        msg: Message to display
+        type: Message type ("i" for info, "w" for warning, "e" for error)
+    """
+    # Console output (fallback)
     if type == "w":
         print(WARN, msg)
+        gui_type = "warning"
     elif type == "e":
         print(ERR, msg)
+        gui_type = "error"
     else:
         print(GIN, msg)
+        gui_type = "info"
+    
+    # GUI output if available
+    if _gui_instance and hasattr(_gui_instance, 'log_message'):
+        try:
+            _gui_instance.log_message(msg, gui_type)
+        except Exception as e:
+            print(f"GUI logging error: {e}")

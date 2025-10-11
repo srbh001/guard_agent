@@ -6,6 +6,8 @@ import gtts
 import os
 from pydub import AudioSegment
 import io
+import threading
+import atexit
 
 
 class GuardAudio:
@@ -14,32 +16,97 @@ class GuardAudio:
         self.state = "IDLE"
         self.model = whisper.load_model(model_size)
         self.fs = 16000
+        self.is_running = False
+        self._audio_lock = threading.Lock()
+
+        # Register cleanup function
+        atexit.register(self.cleanup)
+
+    def cleanup(self):
+        """Clean up audio resources."""
+        try:
+            with self._audio_lock:
+                sd.stop()
+                self.is_running = False
+            sprint("Audio resources cleaned up")
+        except Exception as e:
+            sprint(f"Error cleaning up audio: {e}", "e")
 
     def respond(self, text):
-        sprint(f"Agent says: {text}")
-        gtts_obj = gtts.gTTS(text)
-        mp3_fp = io.BytesIO()
-        gtts_obj.write_to_fp(mp3_fp)
-        mp3_fp.seek(0)
+        """Generate and play audio response with proper resource management."""
+        if not self.is_running:
+            return
 
-        audio = AudioSegment.from_file(mp3_fp, format="mp3")
-        samples = np.array(audio.get_array_of_samples()).astype(np.float32)
-        samples = samples / np.iinfo(np.int16).max  # normalize to -1..1
+        try:
+            with self._audio_lock:
+                sprint(f"Agent says: {text}")
 
-        sd.play(samples, samplerate=audio.frame_rate)
-        sd.wait()
+                gtts_obj = gtts.gTTS(text)
+                mp3_fp = io.BytesIO()
+                gtts_obj.write_to_fp(mp3_fp)
+                mp3_fp.seek(0)
+
+                audio = AudioSegment.from_file(mp3_fp, format="mp3")
+                samples = np.array(audio.get_array_of_samples()).astype(np.float32)
+
+                if len(samples.shape) > 1:
+                    samples = samples.mean(axis=1)
+
+                samples = samples / np.iinfo(np.int16).max  # normalize to -1..1
+
+                sd.play(samples, samplerate=audio.frame_rate)
+                sd.wait()
+
+                mp3_fp.close()
+
+        except Exception as e:
+            sprint(f"Error in audio response: {e}", "e")
 
     def record_and_transcribe(self, duration=5):
-        sprint("Listening...")
-        audio = sd.rec(
-            int(duration * self.fs), samplerate=self.fs, channels=1, dtype="float32"
-        )
-        sd.wait()
+        """Record and transcribe audio with simplified processing."""
+        if not self.is_running:
+            return ""
 
-        result = self.model.transcribe(audio.flatten(), fp16=False, language="en")
-        command = result["text"].lower().strip()
-        sprint(command, type="i")
-        return command
+        try:
+            sprint("Listening...")
+
+            # Record audio without excessive locking
+            audio = sd.rec(
+                int(duration * self.fs), samplerate=self.fs, channels=1, dtype="float32"
+            )
+            sd.wait()
+
+            audio_data = audio.flatten()
+            if len(audio_data) == 0:
+                return ""
+
+            result = self.model.transcribe(
+                audio_data,
+                fp16=False,
+                language="en",
+                condition_on_previous_text=False,  # Helps with accuracy
+                no_speech_threshold=0.6,  # Reduce false transcriptions
+            )
+
+            command = result["text"].lower().strip()
+            if command and len(command) > 1:  # Only log meaningful commands
+                sprint(f"Heard: {command}", type="i")
+            return command
+
+        except Exception as e:
+            sprint(f"Audio error: {str(e)}", "e")
+            return ""
+
+    def start(self):
+        """Start the audio system."""
+        self.is_running = True
+        sprint("Audio system started")
+
+    def stop(self):
+        """Stop the audio system."""
+        self.is_running = False
+        self.cleanup()
+        sprint("Audio system stopped")
 
     def activate_guard_mode(self):
         if self.state == "IDLE":
