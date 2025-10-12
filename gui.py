@@ -37,6 +37,10 @@ class GuardGUI:
         # Callback for cleanup on exit
         self._on_exit_callback = None
 
+        # System state tracking for conditional face recognition display
+        self.current_state = "IDLE"
+        self._state_lock = threading.Lock()
+
         self.setup_ui()
 
         # Log buffer for GUI
@@ -167,6 +171,16 @@ class GuardGUI:
         if self.log_text:
             self.log_text.delete(1.0, tk.END)
 
+    def set_system_state(self, state: str):
+        """
+        Update the current system state.
+        Args:
+            state: One of "IDLE", "MONITORING", "TRUSTED", "INTRUDER"
+        """
+        with self._state_lock:
+            self.current_state = state
+        self.log_message(f"System state changed to: {state}", "system")
+
     def update_camera_display(self):
         """Update the camera display with current frame and detections."""
         # Check if GUI destroyed
@@ -198,39 +212,47 @@ class GuardGUI:
 
         frame = cv2.flip(frame, 1)
 
-        # Get detections and draw bounding boxes
-        detections = self.face_guard.who_is_there(frame)
+        # Get current state
+        with self._state_lock:
+            current_state = self.current_state
 
-        for det in detections:
-            top, right, bottom, left = det["box"]
-            color = (0, 0, 255) if det["is_intruder"] else (0, 255, 0)  # BGR
+        # Only perform face recognition if NOT in IDLE state
+        if current_state != "IDLE":
+            # Get detections and draw bounding boxes
+            detections = self.face_guard.who_is_there(frame)
 
-            # Draw rectangle
-            cv2.rectangle(frame, (left, top), (right, bottom), color, 2)
+            for det in detections:
+                top, right, bottom, left = det["box"]
+                color = (0, 0, 255) if det["is_intruder"] else (0, 255, 0)  # BGR
 
-            # Draw label with background
-            label = f"{det['name']} ({det['confidence']:.2f})"
-            label_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)[0]
+                # Draw rectangle
+                cv2.rectangle(frame, (left, top), (right, bottom), color, 2)
 
-            # Background rectangle for text
-            cv2.rectangle(
-                frame,
-                (left, bottom - label_size[1] - 10),
-                (left + label_size[0], bottom),
-                color,
-                cv2.FILLED,
-            )
+                # Draw label with background
+                label = f"{det['name']} ({det['confidence']:.2f})"
+                label_size = cv2.getTextSize(
+                    label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2
+                )[0]
 
-            # Text
-            cv2.putText(
-                frame,
-                label,
-                (left, bottom - 5),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (255, 255, 255),
-                2,
-            )
+                # Background rectangle for text
+                cv2.rectangle(
+                    frame,
+                    (left, bottom - label_size[1] - 10),
+                    (left + label_size[0], bottom),
+                    color,
+                    cv2.FILLED,
+                )
+
+                # Text
+                cv2.putText(
+                    frame,
+                    label,
+                    (left, bottom - 5),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (255, 255, 255),
+                    2,
+                )
 
         # Convert BGR to RGB for tkinter
         frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)

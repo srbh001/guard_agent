@@ -18,13 +18,14 @@ class SystemState(Enum):
     IDLE = "IDLE"  # Listening, not monitoring
     TRUSTED = "TRUSTED"  # Verified person in control
     INTRUDER = "INTRUDER"  # Unauthorized person detected
+    MONITORING = "MONITORING"  # Actively monitoring
 
 
 class GuardAgent:
     def __init__(self, camera_index: int = 0):
         known = {
             "Saurabh": "saurabh.jpg",
-            "Cherish": "cherish.jpg",
+            # "Cherish": "cherish.jpg",
         }
         self.face_guard = FaceGuard(
             known_faces=known, threshold=0.4, camera_index=camera_index
@@ -40,6 +41,9 @@ class GuardAgent:
 
         self.gui = GuardGUI(self.face_guard)
         set_gui_instance(self.gui)
+
+        # Set initial GUI state to IDLE
+        self.gui.set_system_state("IDLE")
 
         # Set exit callback for GUI
         self.gui.set_exit_callback(self._gui_exit_handler)
@@ -93,9 +97,15 @@ class GuardAgent:
                             any(ac in command for ac in ACTIVATE_COMMANDS)
                             and "room" in command
                         ):
-                            sprint("Attempting to activate guard mode...")
-                            # Verify identity and set state
-                            self.verify_set_state_loop()
+                            sprint("Switching to MONITORING state...")
+                            with self._state_lock:
+                                self.state = SystemState.MONITORING
+                            self.gui.set_system_state("MONITORING")
+                            sprint("Now monitoring room...")
+                            if self.guard_agent.is_running:
+                                self.guard_agent.respond(
+                                    "Monitoring activated. Room is now being watched."
+                                )
 
                         elif "exit" in command or "quit" in command:
                             sprint("Goodbye! Shutting down guard system.")
@@ -105,7 +115,7 @@ class GuardAgent:
                             self.running = False
                             self.shutdown_event.set()
                             # Trigger GUI close if it's still running
-                            if hasattr(self, 'gui') and self.gui:
+                            if hasattr(self, "gui") and self.gui:
                                 try:
                                     self.gui.root.quit()
                                 except Exception:
@@ -114,14 +124,60 @@ class GuardAgent:
 
                     elif current_state == SystemState.TRUSTED:
                         # TRUSTED state: Verified person is in control
-                        if (
-                            any(ac in command for ac in ACTIVATE_COMMANDS)
-                            and "room" in command
-                        ):
-                            # Activate monitoring
-                            sprint("Activating room monitoring...")
-                            if hasattr(self.guard_agent, "activate_guard_mode"):
-                                self.guard_agent.activate_guard_mode()
+                        # Check if person is still present
+                        if self.face_guard.cap and self.face_guard.cap.isOpened():
+                            ret, frame = self.face_guard.cap.read()
+                            if ret:
+                                detections = self.face_guard.who_is_there(frame)
+
+                                # If no person detected, go back to MONITORING
+                                if not detections:
+                                    sprint(
+                                        "No person detected. "
+                                        "Returning to MONITORING state..."
+                                    )
+                                    with self._state_lock:
+                                        self.state = SystemState.MONITORING
+                                    self.gui.set_system_state("MONITORING")
+                                    if self.guard_agent.is_running:
+                                        self.guard_agent.respond(
+                                            "Returning to monitoring mode."
+                                        )
+                                    continue
+
+                                if detections:
+                                    intruder_detected = [
+                                        d for d in detections if d["is_intruder"]
+                                    ]
+
+                                    if intruder_detected:
+                                        detection = intruder_detected[0]
+                                        self.face_guard.save_intruder_face(
+                                            frame, detection
+                                        )
+                                        sprint(
+                                            f"INTRUDER detected! Switching to "
+                                            f"INTRUDER state."
+                                        )
+                                        with self._state_lock:
+                                            self.state = SystemState.INTRUDER
+                                        self.gui.set_system_state("INTRUDER")
+                                        if self.guard_agent.is_running:
+                                            self.guard_agent.respond(
+                                                "INTRUDER ALERT! "
+                                                "Unauthorized person detected!"
+                                            )
+                                        continue
+
+                        #
+                        # if (
+                        #     any(ac in command for ac in ACTIVATE_COMMANDS)
+                        #     and "room" in command
+                        # ):
+                        #     # Activate monitoring
+                        #     sprint("Activating room monitoring...")
+                        #     if hasattr(self.guard_agent, "activate_guard_mode"):
+                        #         self.guard_agent.activate_guard_mode()
 
                         elif "stop" in command or "deactivate" in command:
                             # Deactivate monitoring and return to IDLE
@@ -130,6 +186,7 @@ class GuardAgent:
                                 self.guard_agent.deactivate_guard_mode()
                             with self._state_lock:
                                 self.state = SystemState.IDLE
+                            self.gui.set_system_state("IDLE")
                             sprint("System returned to IDLE state")
 
                         elif "exit" in command or "quit" in command:
@@ -142,7 +199,94 @@ class GuardAgent:
                             self.running = False
                             self.shutdown_event.set()
                             # Trigger GUI close if it's still running
-                            if hasattr(self, 'gui') and self.gui:
+                            if hasattr(self, "gui") and self.gui:
+                                try:
+                                    self.gui.root.quit()
+                                except Exception:
+                                    pass
+                            break
+
+                    elif current_state == SystemState.MONITORING:
+                        # MONITORING state: Actively watching for faces
+                        # Check for faces continuously
+                        if self.face_guard.cap and self.face_guard.cap.isOpened():
+                            ret, frame = self.face_guard.cap.read()
+                            if ret:
+                                detections = self.face_guard.who_is_there(frame)
+
+                                if detections:
+                                    # Check if any trusted person is detected
+                                    trusted_detected = [
+                                        d for d in detections if not d["is_intruder"]
+                                    ]
+                                    intruder_detected = [
+                                        d for d in detections if d["is_intruder"]
+                                    ]
+
+                                    if trusted_detected:
+                                        # Trusted person found, switch to TRUSTED
+                                        verified_person = trusted_detected[0]["name"]
+                                        sprint(
+                                            f"Trusted person '{verified_person}' "
+                                            f"detected! Switching to TRUSTED."
+                                        )
+                                        with self._state_lock:
+                                            self.state = SystemState.TRUSTED
+                                        self.gui.set_system_state("TRUSTED")
+                                        if self.guard_agent.is_running:
+                                            self.guard_agent.respond(
+                                                f"Welcome {verified_person}! "
+                                                f"You now have control."
+                                            )
+                                        setattr(
+                                            self.guard_agent,
+                                            "speaker",
+                                            verified_person,
+                                        )
+                                        continue
+
+                                    elif intruder_detected:
+                                        # Only intruder detected, no trusted person
+                                        detection = intruder_detected[0]
+                                        self.face_guard.save_intruder_face(
+                                            frame, detection
+                                        )
+                                        sprint(
+                                            f"INTRUDER detected! Switching to "
+                                            f"INTRUDER state."
+                                        )
+                                        with self._state_lock:
+                                            self.state = SystemState.INTRUDER
+                                        self.gui.set_system_state("INTRUDER")
+                                        if self.guard_agent.is_running:
+                                            self.guard_agent.respond(
+                                                "INTRUDER ALERT! "
+                                                "Unauthorized person detected!"
+                                            )
+                                        continue
+                                # If no detections, stay in MONITORING
+
+                        # Handle stop command to go back to IDLE
+                        if "stop" in command or "deactivate" in command:
+                            sprint("Deactivating monitoring, returning to IDLE...")
+                            with self._state_lock:
+                                self.state = SystemState.IDLE
+                            self.gui.set_system_state("IDLE")
+                            sprint("System returned to IDLE state")
+                            if self.guard_agent.is_running:
+                                self.guard_agent.respond("Monitoring deactivated.")
+
+                        elif "exit" in command or "quit" in command:
+                            sprint("Exiting guard mode...")
+                            if self.guard_agent.is_running:
+                                self.guard_agent.respond(
+                                    "Goodbye! Shutting down guard system."
+                                )
+                            # Set flags to exit gracefully
+                            self.running = False
+                            self.shutdown_event.set()
+                            # Trigger GUI close if it's still running
+                            if hasattr(self, "gui") and self.gui:
                                 try:
                                     self.gui.root.quit()
                                 except Exception:
@@ -151,7 +295,6 @@ class GuardAgent:
 
                     elif current_state == SystemState.INTRUDER:
                         # INTRUDER state: LLM handles interaction
-                        # intruder cannot exit/deactivate
                         # Check if a verified person appears
                         if self.face_guard.cap and self.face_guard.cap.isOpened():
                             ret, frame = self.face_guard.cap.read()
@@ -170,6 +313,7 @@ class GuardAgent:
                                     )
                                     with self._state_lock:
                                         self.state = SystemState.TRUSTED
+                                    self.gui.set_system_state("TRUSTED")
                                     if self.guard_agent.is_running:
                                         self.guard_agent.respond(
                                             f"Welcome {verified_person}! "
@@ -184,10 +328,12 @@ class GuardAgent:
                                     continue
 
                         # LLM handles all intruder interactions
-                        agent_response = self.llm_agent.respond(command)
-                        sprint("AGENT says: " + agent_response, "w")
-                        if self.guard_agent.is_running:
-                            self.guard_agent.respond(agent_response)
+                        # Only process if there's actual command content
+                        if command.strip():
+                            agent_response = self.llm_agent.respond(command)
+                            sprint("AGENT says: " + agent_response, "w")
+                            if self.guard_agent.is_running:
+                                self.guard_agent.respond(agent_response)
 
                     # Small delay to prevent excessive CPU usage
                     if not self.shutdown_event.wait(0.1):
@@ -326,10 +472,10 @@ class GuardAgent:
             # Ensure cleanup happens
             if self.running:
                 self.stop()
-            
+
             # Wait a bit for threads to finish
             time.sleep(0.3)
-            
+
             sprint("System exit complete")
             sys.exit(0)
 
@@ -370,11 +516,7 @@ class GuardAgent:
                 sprint(f"Error stopping audio: {e}", "w")
 
         # Wait for audio thread (only if not called from audio thread)
-        if (
-            not is_audio_thread
-            and self.audio_thread
-            and self.audio_thread.is_alive()
-        ):
+        if not is_audio_thread and self.audio_thread and self.audio_thread.is_alive():
             sprint("Waiting for audio thread to finish...")
             self.audio_thread.join(timeout=2.0)
             if self.audio_thread.is_alive():
